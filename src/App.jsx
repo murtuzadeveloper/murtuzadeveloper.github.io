@@ -13,6 +13,7 @@ import {
 import MatrixName, { MatrixRainBackground } from './components/MatrixName';
 import ProjectsTab from './components/ProjectsTab';
 import CyberBackground, { TAB_COLOR_PALETTES } from './components/CyberBackground';
+import BackgroundMusic from './components/BackgroundMusic';
 
 const App = () => {
   const [activeTab, setActiveTab] = useState('Contact');
@@ -870,6 +871,11 @@ const App = () => {
           </div>
         </div>
       </footer>
+
+      <BackgroundMusic
+        theme={currentTheme}
+        onHoverChange={(hovered) => setCursorType(hovered ? 'pointer' : 'default')}
+      />
 
       <style dangerouslySetInnerHTML={{
         __html: `
