@@ -329,6 +329,22 @@ export const servicesData = [
             "Compiler Design & Language Runtime Systems",
             "Advanced Operating Systems & Kernel Concepts"
         ]
+    },
+
+    {
+        title: "SMS Marketing, Target Market & Digital Business Growth",
+        points: [
+            "SMS Marketing Campaigns (Bulk SMS, Promotional, Transactional & Triggered Alerts)",
+            "Target Market Research, Audience Segmentation & Ideal Customer Profiling",
+            "Digital Marketing Strategy & Full-Funnel Business Growth Systems",
+            "Automated SMS & Omnichannel Drip Funnels for Lead Capture & Retention",
+            "Geo-Targeted, Behavioral & Demographic Audience Targeting",
+            "A2P Messaging Gateways & CRM/Workflow Integration (Twilio, Custom APIs)",
+            "Performance Marketing & Paid Acquisition (Google Ads, Meta, LinkedIn)",
+            "SEO, Content Marketing & Conversion Rate Optimization (CRO)",
+            "Customer Lifecycle Automation, Re-Engagement & Loyalty Campaigns",
+            "Real-Time Campaign Analytics, A/B Testing & ROI Attribution"
+        ]
     }
 ];
 
