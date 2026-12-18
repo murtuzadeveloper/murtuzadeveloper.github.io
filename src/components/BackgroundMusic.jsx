@@ -4,12 +4,17 @@ import {
   Pause,
   SkipBack,
   SkipForward,
+  RotateCcw,
+  RotateCw,
   Repeat,
   Repeat1,
   ListMusic,
   Volume2,
   VolumeX,
 } from 'lucide-react';
+
+const EQUALIZER_BAR_COUNT = 20;
+const SEEK_STEP_SECONDS = 10;
 
 const MUSIC_MODULES = import.meta.glob(
   '../../music/**/*.{mp3,MP3,wav,WAV,ogg,OGG,m4a,M4A,aac,AAC,flac,FLAC,webm,WEBM,opus,OPUS}',
@@ -24,6 +29,14 @@ const formatTrackTitle = (filePath) => {
   } catch {
     return withoutExt.replace(/[_-]+/g, ' ').trim() || 'Untitled Track';
   }
+};
+
+const formatTime = (seconds) => {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const totalSeconds = Math.floor(seconds);
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
 };
 
 const MUSIC_TRACKS = Object.entries(MUSIC_MODULES)
@@ -50,21 +63,70 @@ const PLAYLIST =
 const BackgroundMusic = ({ theme, onHoverChange }) => {
   const audioRef = useRef(null);
   const containerRef = useRef(null);
+  const barRefs = useRef([]);
+  const audioCtxRef = useRef(null);
+  const analyserRef = useRef(null);
+  const freqDataRef = useRef(null);
+  const sourceConnectedRef = useRef(false);
+  const rafRef = useRef(null);
   const userPausedRef = useRef(false);
   const shouldAutoPlayRef = useRef(true);
   const failedTracksRef = useRef(new Set());
+  const isSeekingRef = useRef(false);
 
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isRepeatOne, setIsRepeatOne] = useState(false);
   const [needsInteraction, setNeedsInteraction] = useState(false);
   const [isPlaylistOpen, setIsPlaylistOpen] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
 
   const currentTrack = PLAYLIST[currentIndex] || PLAYLIST[0];
+
+  /**
+   * Lazily initializes Web Audio API frequency analysis only after AudioContext
+   * can run, so browser autoplay policies never mute <audio> playback.
+   */
+  const ensureAudioAnalyser = useCallback(async () => {
+    const audio = audioRef.current;
+    if (!audio || sourceConnectedRef.current) return;
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+
+    try {
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioCtx();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      if (ctx.state !== 'running' || sourceConnectedRef.current) return;
+
+      const source = ctx.createMediaElementSource(audio);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 64;
+      analyser.smoothingTimeConstant = 0.78;
+      source.connect(analyser);
+      analyser.connect(ctx.destination);
+
+      analyserRef.current = analyser;
+      freqDataRef.current = new Uint8Array(analyser.frequencyBinCount);
+      sourceConnectedRef.current = true;
+    } catch {
+      // Fallback procedural equalizer remains active if Web Audio is unavailable.
+    }
+  }, []);
 
   const attemptPlay = useCallback(() => {
     const audio = audioRef.current;
     if (!audio || userPausedRef.current) return;
+
+    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
 
     const playPromise = audio.play();
     if (playPromise && typeof playPromise.then === 'function') {
@@ -86,6 +148,7 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
     (nextIndex) => {
       userPausedRef.current = false;
       shouldAutoPlayRef.current = true;
+      setCurrentTime(0);
 
       if (nextIndex === currentIndex) {
         const audio = audioRef.current;
@@ -96,10 +159,12 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
         return;
       }
 
+      setDuration(0);
       setCurrentIndex(nextIndex);
     },
     [currentIndex, attemptPlay]
   );
+
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
@@ -130,6 +195,7 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
       if (containerRef.current && containerRef.current.contains(event.target)) {
         return;
       }
+      ensureAudioAnalyser();
       attemptPlay();
     };
 
@@ -143,7 +209,7 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
         window.removeEventListener(evt, unlockAudio, { capture: true });
       });
     };
-  }, [needsInteraction, attemptPlay]);
+  }, [needsInteraction, attemptPlay, ensureAudioAnalyser]);
 
   useEffect(() => {
     if (!isPlaylistOpen) return;
@@ -158,9 +224,73 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
     return () => window.removeEventListener('pointerdown', handleOutsideClick);
   }, [isPlaylistOpen]);
 
+  useEffect(() => {
+    const barLevels = new Float32Array(EQUALIZER_BAR_COUNT).fill(0.14);
+
+    const renderEqualizer = (timestamp) => {
+      const analyser = analyserRef.current;
+      const freqData = freqDataRef.current;
+      const hasLiveSignal =
+        isPlaying &&
+        analyser &&
+        freqData &&
+        audioCtxRef.current?.state === 'running';
+
+      if (hasLiveSignal) {
+        analyser.getByteFrequencyData(freqData);
+      }
+
+      for (let i = 0; i < EQUALIZER_BAR_COUNT; i += 1) {
+        let targetLevel = 0.12;
+
+        if (isPlaying) {
+          if (hasLiveSignal) {
+            const binIndex = Math.min(
+              freqData.length - 1,
+              Math.floor((i / EQUALIZER_BAR_COUNT) * (freqData.length * 0.85))
+            );
+            targetLevel = Math.max(0.14, freqData[binIndex] / 255);
+          } else {
+            const t = timestamp * 0.0055;
+            const waveA = Math.sin(t + i * 0.55) * 0.32;
+            const waveB = Math.cos(t * 1.45 - i * 0.35) * 0.25;
+            targetLevel = Math.min(0.95, Math.max(0.16, 0.48 + waveA + waveB));
+          }
+        }
+
+        const smoothing = isPlaying ? 0.32 : 0.15;
+        barLevels[i] += (targetLevel - barLevels[i]) * smoothing;
+
+        const barEl = barRefs.current[i];
+        if (barEl) {
+          const pct = Math.round(barLevels[i] * 100);
+          barEl.style.height = `${pct}%`;
+          barEl.style.opacity = isPlaying ? `${0.45 + barLevels[i] * 0.55}` : '0.3';
+        }
+      }
+
+      rafRef.current = requestAnimationFrame(renderEqualizer);
+    };
+
+    rafRef.current = requestAnimationFrame(renderEqualizer);
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
+  }, [isPlaying]);
+
+  useEffect(() => {
+    return () => {
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        audioCtxRef.current.close().catch(() => {});
+      }
+    };
+  }, []);
+
   const togglePlayPause = () => {
     const audio = audioRef.current;
     if (!audio) return;
+
+    ensureAudioAnalyser();
 
     if (!audio.paused) {
       userPausedRef.current = true;
@@ -175,12 +305,36 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
     }
   };
 
+  const seekBy = (deltaSeconds) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    const maxDuration = Number.isFinite(audio.duration) ? audio.duration : duration;
+    const nextTime = Math.min(
+      maxDuration || Infinity,
+      Math.max(0, (audio.currentTime || 0) + deltaSeconds)
+    );
+    audio.currentTime = nextTime;
+    setCurrentTime(nextTime);
+  };
+
+  const handleTimelineChange = (event) => {
+    const nextTime = Number(event.target.value);
+    setCurrentTime(nextTime);
+    const audio = audioRef.current;
+    if (audio) {
+      audio.currentTime = nextTime;
+    }
+  };
+
   const handlePrev = () => {
+    ensureAudioAnalyser();
     const prevIndex = (currentIndex - 1 + PLAYLIST.length) % PLAYLIST.length;
     goToTrack(prevIndex);
   };
 
   const handleNext = () => {
+    ensureAudioAnalyser();
     const nextIndex = (currentIndex + 1) % PLAYLIST.length;
     goToTrack(nextIndex);
   };
@@ -194,6 +348,7 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
       const audio = audioRef.current;
       if (audio) {
         audio.currentTime = 0;
+        setCurrentTime(0);
         attemptPlay();
       }
       return;
@@ -216,13 +371,15 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
 
   const primaryColor = theme?.primary || '#3b82f6';
   const accentColor = theme?.accent || '#60a5fa';
+  const progressPercent =
+    duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
 
   return (
     <div
       ref={containerRef}
       onMouseEnter={() => onHoverChange?.(true)}
       onMouseLeave={() => onHoverChange?.(false)}
-      className="fixed bottom-4 right-4 sm:bottom-5 sm:right-5 z-[110] flex flex-col items-end gap-2 max-w-[calc(100vw-2rem)] select-none"
+      className="fixed bottom-4 right-4 sm:bottom-5 sm:right-5 z-[110] flex flex-col items-end gap-2 w-[calc(100vw-2rem)] sm:w-[360px] select-none"
     >
       <audio
         ref={audioRef}
@@ -236,13 +393,26 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
           setNeedsInteraction(false);
         }}
         onPause={() => setIsPlaying(false)}
+        onLoadedMetadata={(e) => {
+          const nextDuration = e.currentTarget.duration;
+          if (Number.isFinite(nextDuration)) setDuration(nextDuration);
+        }}
+        onDurationChange={(e) => {
+          const nextDuration = e.currentTarget.duration;
+          if (Number.isFinite(nextDuration)) setDuration(nextDuration);
+        }}
+        onTimeUpdate={(e) => {
+          if (!isSeekingRef.current) {
+            setCurrentTime(e.currentTarget.currentTime || 0);
+          }
+        }}
         onEnded={handleEnded}
         onError={handleError}
       />
 
       {isPlaylistOpen && (
         <div
-          className="w-72 sm:w-80 max-h-60 overflow-y-auto rounded-2xl bg-slate-950/95 backdrop-blur-xl border p-2 shadow-2xl"
+          className="w-full max-h-60 overflow-y-auto rounded-2xl bg-slate-950/95 backdrop-blur-xl border p-2 shadow-2xl"
           style={{
             borderColor: `${primaryColor}55`,
             boxShadow: `0 12px 40px rgba(0,0,0,0.8), 0 0 24px ${primaryColor}25`,
@@ -264,6 +434,7 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
                   key={track.id}
                   type="button"
                   onClick={() => {
+                    ensureAudioAnalyser();
                     goToTrack(idx);
                     setIsPlaylistOpen(false);
                   }}
@@ -301,7 +472,7 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
       )}
 
       <div
-        className="flex items-center gap-2 sm:gap-2.5 px-3 py-2 rounded-full bg-slate-950/90 backdrop-blur-xl border text-xs font-mono text-white transition-all duration-300"
+        className="w-full flex flex-col gap-2 px-3.5 py-2.5 rounded-2xl bg-slate-950/90 backdrop-blur-xl border text-xs font-mono text-white transition-all duration-300"
         style={{
           borderColor: isPlaying ? `${primaryColor}80` : 'rgba(255,255,255,0.15)',
           boxShadow: isPlaying
@@ -309,89 +480,176 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
             : '0 8px 30px rgba(0,0,0,0.6)',
         }}
       >
-        <button
-          type="button"
-          onClick={() => setIsPlaylistOpen((prev) => !prev)}
-          aria-label="Toggle music playlist"
-          title="Playlist"
-          className="flex items-center gap-2 min-w-0 px-1 py-0.5 rounded-full hover:bg-white/5 transition-colors cursor-pointer"
-        >
-          {isPlaying ? (
-            <Volume2 size={15} className="shrink-0" style={{ color: accentColor }} />
-          ) : (
-            <VolumeX size={15} className="shrink-0 text-slate-400" />
-          )}
-          <div className="flex flex-col items-start min-w-0 max-w-[110px] sm:max-w-[155px]">
-            <span className="w-full truncate text-[10px] font-bold tracking-wider text-slate-200 leading-tight">
-              {needsInteraction && !isPlaying ? 'Tap to Play Music' : currentTrack.title}
-            </span>
-            <span className="text-[9px] text-slate-400 leading-tight">
-              {currentIndex + 1}/{PLAYLIST.length}
-              {isRepeatOne ? ' • Repeat 1' : ''}
-            </span>
+        {/* Top Row: Track Info + Transport Controls */}
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setIsPlaylistOpen((prev) => !prev)}
+            aria-label="Toggle music playlist"
+            title="Playlist"
+            className="flex items-center gap-2 min-w-0 px-1 py-0.5 rounded-lg hover:bg-white/5 transition-colors cursor-pointer"
+          >
+            {isPlaying ? (
+              <Volume2 size={15} className="shrink-0" style={{ color: accentColor }} />
+            ) : (
+              <VolumeX size={15} className="shrink-0 text-slate-400" />
+            )}
+            <div className="flex flex-col items-start min-w-0">
+              <span className="w-full truncate text-[11px] font-bold tracking-wider text-slate-200 leading-tight">
+                {needsInteraction && !isPlaying ? 'Tap to Play Music' : currentTrack.title}
+              </span>
+              <span className="text-[9px] text-slate-400 leading-tight">
+                {currentIndex + 1}/{PLAYLIST.length}
+                {isRepeatOne ? ' • Repeat 1' : ''}
+              </span>
+            </div>
+            <ListMusic size={13} className="shrink-0 text-slate-400" />
+          </button>
+
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={handlePrev}
+              aria-label="Previous song"
+              title="Previous song"
+              className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-white/10 active:scale-90 transition-all cursor-pointer"
+            >
+              <SkipBack size={13} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => seekBy(-SEEK_STEP_SECONDS)}
+              aria-label="Rewind 10 seconds"
+              title="Rewind 10s"
+              className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-white/10 active:scale-90 transition-all cursor-pointer"
+            >
+              <RotateCcw size={13} />
+            </button>
+
+            <button
+              type="button"
+              onClick={togglePlayPause}
+              aria-label={isPlaying ? 'Pause background music' : 'Play background music'}
+              title={isPlaying ? 'Pause' : 'Play'}
+              className="p-1.5 rounded-full text-white transition-all hover:scale-105 active:scale-95 cursor-pointer mx-0.5"
+              style={{
+                backgroundColor: isPlaying ? `${primaryColor}35` : 'rgba(255,255,255,0.1)',
+                border: `1px solid ${isPlaying ? `${primaryColor}80` : 'rgba(255,255,255,0.15)'}`,
+              }}
+            >
+              {isPlaying ? <Pause size={13} /> : <Play size={13} className="translate-x-[0.5px]" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => seekBy(SEEK_STEP_SECONDS)}
+              aria-label="Forward 10 seconds"
+              title="Forward 10s"
+              className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-white/10 active:scale-90 transition-all cursor-pointer"
+            >
+              <RotateCw size={13} />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleNext}
+              aria-label="Next song"
+              title="Next song"
+              className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-white/10 active:scale-90 transition-all cursor-pointer"
+            >
+              <SkipForward size={13} />
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleRepeatOne}
+              aria-label={isRepeatOne ? 'Disable repeat one song' : 'Repeat one song'}
+              aria-pressed={isRepeatOne}
+              title={isRepeatOne ? 'Repeat One: ON' : 'Repeat One: OFF (Auto Next)'}
+              className="p-1.5 rounded-full transition-all active:scale-90 cursor-pointer"
+              style={
+                isRepeatOne
+                  ? {
+                      color: accentColor,
+                      backgroundColor: `${primaryColor}30`,
+                      border: `1px solid ${primaryColor}70`,
+                    }
+                  : {
+                      color: '#94a3b8',
+                      border: '1px solid transparent',
+                    }
+              }
+            >
+              {isRepeatOne ? <Repeat1 size={13} /> : <Repeat size={13} />}
+            </button>
           </div>
-          <ListMusic size={13} className="shrink-0 text-slate-400 hidden sm:block" />
-        </button>
+        </div>
 
-        <div className="h-4 w-px bg-white/10 shrink-0" />
+        {/* Equalizer Spectrum Visualization */}
+        <div
+          className="h-6 w-full flex items-end gap-[3px] px-1 rounded-lg bg-white/[0.03] border border-white/5 py-1"
+          aria-hidden="true"
+        >
+          {Array.from({ length: EQUALIZER_BAR_COUNT }).map((_, index) => (
+            <span
+              key={index}
+              ref={(el) => {
+                barRefs.current[index] = el;
+              }}
+              className="flex-1 rounded-full transition-[opacity] duration-150"
+              style={{
+                height: '14%',
+                background: `linear-gradient(to top, ${primaryColor}, ${accentColor})`,
+                boxShadow: isPlaying ? `0 0 8px ${primaryColor}55` : 'none',
+              }}
+            />
+          ))}
+        </div>
 
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={handlePrev}
-            aria-label="Previous song"
-            title="Previous song"
-            className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-white/10 active:scale-90 transition-all cursor-pointer"
-          >
-            <SkipBack size={14} />
-          </button>
-
-          <button
-            type="button"
-            onClick={togglePlayPause}
-            aria-label={isPlaying ? 'Pause background music' : 'Play background music'}
-            title={isPlaying ? 'Pause' : 'Play'}
-            className="p-1.5 rounded-full text-white transition-all hover:scale-105 active:scale-95 cursor-pointer"
-            style={{
-              backgroundColor: isPlaying ? `${primaryColor}35` : 'rgba(255,255,255,0.1)',
-              border: `1px solid ${isPlaying ? `${primaryColor}80` : 'rgba(255,255,255,0.15)'}`,
-            }}
-          >
-            {isPlaying ? <Pause size={14} /> : <Play size={14} className="translate-x-[0.5px]" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={handleNext}
-            aria-label="Next song"
-            title="Next song"
-            className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-white/10 active:scale-90 transition-all cursor-pointer"
-          >
-            <SkipForward size={14} />
-          </button>
-
-          <button
-            type="button"
-            onClick={toggleRepeatOne}
-            aria-label={isRepeatOne ? 'Disable repeat one song' : 'Repeat one song'}
-            aria-pressed={isRepeatOne}
-            title={isRepeatOne ? 'Repeat One: ON' : 'Repeat One: OFF (Auto Next)'}
-            className="p-1.5 rounded-full transition-all active:scale-90 cursor-pointer"
-            style={
-              isRepeatOne
-                ? {
-                    color: accentColor,
-                    backgroundColor: `${primaryColor}30`,
-                    border: `1px solid ${primaryColor}70`,
-                  }
-                : {
-                    color: '#94a3b8',
-                    border: '1px solid transparent',
-                  }
-            }
-          >
-            {isRepeatOne ? <Repeat1 size={14} /> : <Repeat size={14} />}
-          </button>
+        {/* Interactive Seek Timeline */}
+        <div className="flex items-center gap-2">
+          <span className="text-[10px] text-slate-400 tabular-nums w-8 shrink-0">
+            {formatTime(currentTime)}
+          </span>
+          <div className="relative flex-1 flex items-center h-4">
+            <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+              <div
+                className="h-full rounded-full transition-[width] duration-75"
+                style={{
+                  width: `${progressPercent}%`,
+                  background: `linear-gradient(to right, ${primaryColor}, ${accentColor})`,
+                  boxShadow: `0 0 8px ${primaryColor}80`,
+                }}
+              />
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={duration > 0 ? duration : 0}
+              step={0.1}
+              value={Math.min(currentTime, duration || 0)}
+              disabled={duration <= 0}
+              aria-label="Seek music timeline"
+              onMouseDown={() => {
+                isSeekingRef.current = true;
+              }}
+              onTouchStart={() => {
+                isSeekingRef.current = true;
+              }}
+              onChange={handleTimelineChange}
+              onMouseUp={() => {
+                isSeekingRef.current = false;
+              }}
+              onTouchEnd={() => {
+                isSeekingRef.current = false;
+              }}
+              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer disabled:cursor-default"
+            />
+          </div>
+          <span className="text-[10px] text-slate-400 tabular-nums w-8 text-right shrink-0">
+            {formatTime(duration)}
+          </span>
         </div>
       </div>
     </div>
