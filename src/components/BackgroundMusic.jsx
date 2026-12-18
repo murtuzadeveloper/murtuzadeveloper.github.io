@@ -13,8 +13,20 @@ import {
   VolumeX,
 } from 'lucide-react';
 
-const EQUALIZER_BAR_COUNT = 20;
+const EQUALIZER_BAR_COUNT = 28;
 const SEEK_STEP_SECONDS = 10;
+
+const getEqualizerColors = (index, total) => {
+  const ratio = index / Math.max(1, total - 1);
+  const hueStart = Math.round(185 + ratio * 195); // cyan -> blue -> violet -> pink -> orange -> emerald
+  const hueEnd = (hueStart + 32) % 360;
+  return {
+    bottom: `hsl(${hueStart % 360}, 95%, 52%)`,
+    mid: `hsl(${(hueStart + 16) % 360}, 100%, 62%)`,
+    top: `hsl(${hueEnd}, 100%, 72%)`,
+    glow: `hsla(${hueStart % 360}, 100%, 60%, 0.65)`,
+  };
+};
 
 const MUSIC_MODULES = import.meta.glob(
   '../../music/**/*.{mp3,MP3,wav,WAV,ogg,OGG,m4a,M4A,aac,AAC,flac,FLAC,webm,WEBM,opus,OPUS}',
@@ -64,6 +76,7 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
   const audioRef = useRef(null);
   const containerRef = useRef(null);
   const barRefs = useRef([]);
+  const peakRefs = useRef([]);
   const audioCtxRef = useRef(null);
   const analyserRef = useRef(null);
   const freqDataRef = useRef(null);
@@ -226,6 +239,7 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
 
   useEffect(() => {
     const barLevels = new Float32Array(EQUALIZER_BAR_COUNT).fill(0.14);
+    const peakLevels = new Float32Array(EQUALIZER_BAR_COUNT).fill(0.16);
 
     const renderEqualizer = (timestamp) => {
       const analyser = analyserRef.current;
@@ -241,7 +255,7 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
       }
 
       for (let i = 0; i < EQUALIZER_BAR_COUNT; i += 1) {
-        let targetLevel = 0.12;
+        let targetLevel = 0.1;
 
         if (isPlaying) {
           if (hasLiveSignal) {
@@ -251,21 +265,36 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
             );
             targetLevel = Math.max(0.14, freqData[binIndex] / 255);
           } else {
-            const t = timestamp * 0.0055;
-            const waveA = Math.sin(t + i * 0.55) * 0.32;
-            const waveB = Math.cos(t * 1.45 - i * 0.35) * 0.25;
-            targetLevel = Math.min(0.95, Math.max(0.16, 0.48 + waveA + waveB));
+            const t = timestamp * 0.006;
+            const centerBias = 1 - Math.abs((i / (EQUALIZER_BAR_COUNT - 1)) * 2 - 1) * 0.22;
+            const waveA = Math.sin(t + i * 0.48) * 0.3;
+            const waveB = Math.cos(t * 1.55 - i * 0.32) * 0.22;
+            const waveC = Math.sin(t * 2.2 + i * 0.9) * 0.12;
+            targetLevel = Math.min(0.98, Math.max(0.14, (0.5 + waveA + waveB + waveC) * centerBias));
           }
         }
 
-        const smoothing = isPlaying ? 0.32 : 0.15;
+        const smoothing = isPlaying ? 0.34 : 0.14;
         barLevels[i] += (targetLevel - barLevels[i]) * smoothing;
+
+        if (barLevels[i] >= peakLevels[i]) {
+          peakLevels[i] = barLevels[i];
+        } else {
+          peakLevels[i] = Math.max(barLevels[i], peakLevels[i] - (isPlaying ? 0.012 : 0.02));
+        }
 
         const barEl = barRefs.current[i];
         if (barEl) {
           const pct = Math.round(barLevels[i] * 100);
           barEl.style.height = `${pct}%`;
-          barEl.style.opacity = isPlaying ? `${0.45 + barLevels[i] * 0.55}` : '0.3';
+          barEl.style.opacity = isPlaying ? `${0.55 + barLevels[i] * 0.45}` : '0.32';
+        }
+
+        const peakEl = peakRefs.current[i];
+        if (peakEl) {
+          const peakBottom = Math.min(96, Math.round(peakLevels[i] * 100));
+          peakEl.style.bottom = `${peakBottom}%`;
+          peakEl.style.opacity = isPlaying ? '0.95' : '0.25';
         }
       }
 
@@ -379,7 +408,7 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
       ref={containerRef}
       onMouseEnter={() => onHoverChange?.(true)}
       onMouseLeave={() => onHoverChange?.(false)}
-      className="fixed bottom-4 right-4 sm:bottom-5 sm:right-5 z-[110] flex flex-col items-end gap-2 w-[calc(100vw-2rem)] sm:w-[360px] select-none"
+      className="fixed bottom-4 right-4 sm:bottom-5 sm:right-5 z-[110] flex flex-col items-end gap-2 w-[calc(100vw-2rem)] sm:w-[410px] select-none"
     >
       <audio
         ref={audioRef}
@@ -586,25 +615,63 @@ const BackgroundMusic = ({ theme, onHoverChange }) => {
           </div>
         </div>
 
-        {/* Equalizer Spectrum Visualization */}
+        {/* Colorful Spectrum Equalizer Visualization */}
         <div
-          className="h-6 w-full flex items-end gap-[3px] px-1 rounded-lg bg-white/[0.03] border border-white/5 py-1"
+          className="relative h-20 sm:h-24 w-full flex items-end gap-[3px] px-2.5 py-2 rounded-xl bg-slate-950/90 border border-white/10 overflow-hidden"
+          style={{
+            boxShadow: isPlaying
+              ? `inset 0 0 24px ${primaryColor}22, 0 0 16px rgba(168, 85, 247, 0.16)`
+              : 'inset 0 0 14px rgba(0, 0, 0, 0.6)',
+          }}
           aria-hidden="true"
         >
-          {Array.from({ length: EQUALIZER_BAR_COUNT }).map((_, index) => (
-            <span
-              key={index}
-              ref={(el) => {
-                barRefs.current[index] = el;
-              }}
-              className="flex-1 rounded-full transition-[opacity] duration-150"
-              style={{
-                height: '14%',
-                background: `linear-gradient(to top, ${primaryColor}, ${accentColor})`,
-                boxShadow: isPlaying ? `0 0 8px ${primaryColor}55` : 'none',
-              }}
-            />
-          ))}
+          {/* Ambient neon backdrop glow */}
+          <div
+            className={`pointer-events-none absolute inset-0 transition-opacity duration-500 ${
+              isPlaying ? 'opacity-100' : 'opacity-20'
+            }`}
+            style={{
+              background:
+                'radial-gradient(circle at 20% 85%, rgba(6,182,212,0.22), transparent 45%), radial-gradient(circle at 55% 80%, rgba(168,85,247,0.24), transparent 48%), radial-gradient(circle at 85% 85%, rgba(249,115,22,0.22), transparent 45%)',
+            }}
+          />
+
+          {/* Subtle analyzer grid lines */}
+          <div className="pointer-events-none absolute inset-x-2 inset-y-2 flex flex-col justify-between opacity-20">
+            <div className="border-t border-white/20" />
+            <div className="border-t border-white/20" />
+            <div className="border-t border-white/20" />
+          </div>
+
+          {Array.from({ length: EQUALIZER_BAR_COUNT }).map((_, index) => {
+            const colors = getEqualizerColors(index, EQUALIZER_BAR_COUNT);
+            return (
+              <div key={index} className="relative flex-1 h-full flex items-end">
+                <span
+                  ref={(el) => {
+                    barRefs.current[index] = el;
+                  }}
+                  className="w-full rounded-t-full rounded-b-[2px] transition-[opacity] duration-150"
+                  style={{
+                    height: '14%',
+                    background: `linear-gradient(to top, ${colors.bottom}, ${colors.mid}, ${colors.top})`,
+                    boxShadow: isPlaying ? `0 0 10px ${colors.glow}` : 'none',
+                  }}
+                />
+                <span
+                  ref={(el) => {
+                    peakRefs.current[index] = el;
+                  }}
+                  className="absolute left-0 right-0 h-[2.5px] rounded-full"
+                  style={{
+                    bottom: '16%',
+                    backgroundColor: '#ffffff',
+                    boxShadow: isPlaying ? `0 0 8px ${colors.top}` : 'none',
+                  }}
+                />
+              </div>
+            );
+          })}
         </div>
 
         {/* Interactive Seek Timeline */}
